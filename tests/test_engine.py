@@ -128,7 +128,6 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(plan["--blyat-mtp-experts-host"])
         self.assertNotIn("--blyat-resident", plan)
 
-    @unittest.skipIf(WINDOWS, "the available-memory override is a Linux test hook")
     def test_laptop_auto_ram_leaves_headroom_and_is_clamped(self):
         for available, expected in ((10240, "6144"), (4096, "1024"), (65536, "8448")):
             with self.subTest(available=available):

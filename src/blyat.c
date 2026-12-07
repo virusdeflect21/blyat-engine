@@ -20,6 +20,16 @@
 #endif
 
 #define BLYAT_PATH 4096
+#ifdef _WIN32
+#define SEPARATOR "\\"
+#else
+#define SEPARATOR "/"
+#endif
+#if defined(_MSC_VER)
+#define NORETURN __declspec(noreturn)
+#else
+#define NORETURN _Noreturn
+#endif
 #define RAM_AUTO (-1)
 #define MIB (1024ULL * 1024ULL)
 
@@ -98,7 +108,7 @@ static void usage(FILE *out) {
           "Plan prints the backend argv, one argument per line.\n", out);
 }
 
-static void fail(const char *name, const char *why) {
+NORETURN static void fail(const char *name, const char *why) {
     fprintf(stderr, "blyat-engine: %s: %s\n", name, why);
     exit(2);
 }
@@ -116,7 +126,6 @@ static const char *choice(const char *flag, const char *s, const char *const *ch
     for (; *choices; ++choices)
         if (!strcmp(s, *choices)) return s;
     fail(flag, "unknown value");
-    return NULL;
 }
 
 static Config profile(const char *name) {
@@ -127,18 +136,17 @@ static Config profile(const char *name) {
     if (!strcmp(name, "balanced")) return balanced;
     if (!strcmp(name, "fast")) return fast;
     fail("--profile", "expected quality, laptop, 3gb, tiny, balanced, or fast");
-    return tiny;
 }
 
 // Available physical memory in bytes, or zero when the platform does not report it.
 static unsigned long long available_ram(void) {
+    const char *override = getenv("BLYAT_AVAILABLE_MIB");  // tests
+    if (override && *override) return strtoull(override, NULL, 10) * MIB;
 #ifdef _WIN32
     MEMORYSTATUSEX status;
     status.dwLength = sizeof(status);
     return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : 0;
 #else
-    const char *override = getenv("BLYAT_AVAILABLE_MIB");  // tests
-    if (override && *override) return strtoull(override, NULL, 10) * MIB;
     FILE *meminfo = fopen("/proc/meminfo", "r");
     if (!meminfo) return 0;
     char line[256];
@@ -190,7 +198,9 @@ static char **utf8_argv(int *argc) {
 #endif
 
 static void asset_path(char out[BLYAT_PATH], const char *dir, const char *name, int check) {
-    const int n = snprintf(out, BLYAT_PATH, "%s/%s", dir, name);
+    const size_t len = strlen(dir);
+    const int joined = len && strchr("/\\", dir[len - 1]);  // "C:\\" or "/" already end in one
+    const int n = snprintf(out, BLYAT_PATH, joined ? "%s%s" : "%s" SEPARATOR "%s", dir, name);
     if (n < 0 || n >= BLYAT_PATH) fail(name, "path is too long");
     if (!check) return;
 #ifdef _WIN32
