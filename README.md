@@ -1,69 +1,65 @@
 # blyat-engine
 
-A Linux inference runtime designed for a **3 GB GPU and 8 GB of system RAM**. It targets the Qwen4-35B-A3B Compact pack, the Q4 Engram lookup table, Jason Titus's recurrent-depth adapter, and MTP speculative decoding.
+Quality-first local Qwen4 inference with resident weights. The recommended model is DASLab's **Qwen4-35B-A3B GSQ-RCO IQ3_XXS** with its **Q8_0 Engram table** and **Jason Titus's recurrent-depth adapter v2.2**.
 
-Blyat provides a small C launcher, native memory and loading changes, and a benchmark that checks greedy token parity. Model computation uses a pinned and patched Strata Q4 Lite backend. The launcher replaces itself with the backend, so inference needs one process and the token protocol needs no Python.
+DASLab measured 76.08 on its five-benchmark task average for IQ3_XXS and 75.91 for the BF16 base model. IQ3_XXS is a mixed-precision quantization with an average of 3.25 bits per weight. Those results used the BF16 Engram table. DASLab did not report the same benchmark with Q8_0 Engram or the Titus adapter. [DASLab model card](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Titus v2.2 results](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 
-**Hardware status.** The 3 GB / 8 GB profile is a fit target. Full-model generation, memory peaks, speed, and token parity need validation on a physical GPU. The published Strata model weights occupy about 23.5 GB across the required files. Use a local SSD whose filesystem supports direct I/O.
+## Run GSQ-RCO
 
-## Build and run
+On Linux with Python 3.11+, a compiler, CMake, Git, and curl:
 
-Use a GPU toolchain, GCC or Clang, GNU Make, Git, CMake 3.24+, curl, and at least 24 GB of free SSD space for the assets, plus build space. The C launcher only needs a C compiler and Make.
+```sh
+tools/build-rco.sh cpu
+# tools/build-rco.sh cuda 80   # example for an A100, with the CUDA toolkit installed
+python3 tools/rco.py plan
+python3 tools/rco.py fetch
+python3 tools/rco.py serve
+# On a GPU build, add --gpu-layers 99 if the device can hold the weights.
+```
+
+The launcher uses FP16 KV, a single sequence, and the model's `xhigh` reasoning effort. It starts an OpenAI-compatible server on `127.0.0.1:3000`.
+
+```sh
+curl http://127.0.0.1:3000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Explain why bread rises."}],"max_tokens":256}'
+```
+
+- **Titus loop** is the default. `--passes 2` reduces recurrent compute. The adapter is loaded from a pinned, SHA-256-verified GGUF sidecar.
+- **MTP** uses the same DASLab checkpoint with `--mode mtp` on the serve command. The pinned GGUF backend supports MTP and the Titus loop separately.
+- **Q8_0 Engram** uses the publisher's smaller table and saves 19.20 GB compared with the BF16 file. Both available model tiers use Q8_0 Engram.
+- **IQ2_S** is the smaller option. Add `--quant iq2-s` to both fetch and serve. DASLab measured 72.31 on its task average for this variant, or 95.3% of the BF16 baseline with the BF16 Engram table.
+
+### Memory and storage
+
+The Q8_0 Engram file is **21.76 GB** by itself. At a 4K context the IQ3_XXS configuration has **37.39 GB of files** and a conservative startup estimate of **37.8 GiB available RAM**. IQ2_S has **35.24 GB of files** and an estimate of **35.8 GiB available RAM**. Choose a machine with at least **48 GiB of total system RAM** for CPU-only use to leave room for the OS and other processes. Larger contexts increase runtime memory. GPU offloading can put part of the backbone in VRAM, while the Engram table stays in host RAM. The launcher uses a conservative host estimate even with GPU offloading enabled.
+
+The patched backend reads the model files during startup, disables on-demand tensor reads, and locks host weights in RAM. Lock failure stops startup. On Linux the process needs a high enough hard `RLIMIT_MEMLOCK` or the `CAP_IPC_LOCK` capability. Once loaded, generation uses the resident model and does not stream experts or Engram rows from SSD. The server has no configured disk cache. The SSD can still be used by the OS or other processes. Downloads are checksum-verified and resumed from partial files.
+
+The current 8 GiB Cloud PC cannot hold even the Q8_0 Engram table. It has no GPU, and its free storage is smaller than either backbone GGUF. The preflight checks available memory and disk space before starting a full-model load or download.
+
+## Run Titus and MTP together on Strata
+
+The C launcher's default `quality` profile provides the other compatibility path. It uses **Strata Ultra**, **Q8_0 Engram**, **FP16 KV**, and the fork's **Titus plus MTP** execution. It loads all target experts into pinned RAM or VRAM and refuses to start if the Engram table cannot be locked in RAM. It defaults to two MTP drafts and three loop passes.
 
 ```sh
 make
-tools/build-backend.sh cuda 61             # Pascal GTX 1060, use CUDA 12.x
-# tools/build-backend.sh cuda 75           # Turing
-# tools/build-backend.sh hip gfx1030      # example AMD build, requires matching ROCm
-tools/assets.sh fetch assets
+tools/build-backend.sh cuda 61  # Pascal, CUDA 12.x
+# tools/build-backend.sh hip gfx1030
+tools/assets.sh fetch assets ultra
+build/blyat-engine run --assets assets --backend build/strata-cuda/strata-q4-lite
 ```
 
-Install the optional client dependencies if you want text input. The launcher and token-ID benchmark work without them.
+The default quality profile places the output projection, token embeddings, and MTP experts in host RAM to conserve VRAM. The Ultra and Engram files together are about **49.84 GB** before the MTP and loop files. Plan for **64 GiB of system RAM** when targeting a small GPU. Full-model fit and speed on a 3 GB card still need measurement. For the raw-token protocol, wait for `READY`, send `GEN 32 temperature=0 seed=1 248045,872,198`, and read the `T` lines until `DONE`. Send `QUIT` to exit. For optional text input, install `jinja2` and `tokenizers` and use `tools/blyat.py chat`.
+
+The older `3gb`, `tiny`, `balanced`, and `fast` C profiles are explicit compatibility options. They use the Compact model and Q4 Engram with SSD-backed expert placement. Fetch those assets with `tools/assets.sh fetch assets compact` if you need to reproduce the prior setup. The Strata fork is pinned to [`50b4006`](https://github.com/aiordanescu/Strata/tree/50b4006c2f4fa52f0f0af52477f6b39ab9dee65f). [Strata model card](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+
+## Verification
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install 'jinja2>=3.1,<4' 'tokenizers>=0.23,<1'
-.venv/bin/python tools/blyat.py chat --text 'Explain why bread rises.' --tokens 96 -- \
+make test
+python3 tools/blyat.py tune --prompts bench/prompts.ids --tokens 64 --runs 2 -- \
   --assets assets --backend build/strata-cuda/strata-q4-lite
 ```
 
-The backend also takes raw token IDs and can stay resident for multiple requests. Start it interactively, wait for `READY`, and enter a line such as `GEN 32 temperature=0 seed=1 248045,872,198`. The process emits one `T <id>` per output token and a final `DONE` line. Send `QUIT` after the reply.
-
-```sh
-build/blyat-engine run --assets assets --backend build/strata-cuda/strata-q4-lite
-build/blyat-engine plan --assets assets --backend build/strata-cuda/strata-q4-lite
-```
-
-The fork is pinned to commit [`50b4006`](https://github.com/aiordanescu/Strata/tree/50b4006c2f4fa52f0f0af52477f6b39ab9dee65f). The asset helper pins both Hugging Face revisions and verifies SHA-256 checksums before renaming partial downloads. The Titus adapter uses the exact checkpoint revision documented by the fork. [Compact model card](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) · [Titus adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/tree/7b08957d6bf36562a825e3c248285c37f6c361b6)
-
-## Memory policy
-
-| Profile | Context | Prefill chunk | Host target for routed experts | KV | MTP draft width |
-| --- | ---: | ---: | ---: | --- | ---: |
-| `3gb` (default) | 1,024 | 16 | 3,584 MiB | Q4 | 1 |
-| `tiny` | 512 | 8 | SSD ring only in practice | Q4 | 1 |
-| `balanced` | 4,096 | 64 | 768 MiB | INT8 | 2 |
-| `fast` | 4,096 | 256 | 3,072 MiB | INT8 | 2 |
-
-The first two profiles put target routed experts in pinned host RAM or on SSD and put MTP experts in pinned host RAM. GPUs without virtual memory support can use the zero expert VRAM cap. The remaining profiles use the fork's elastic GPU/host/SSD placement and require device virtual memory support. All profiles default to two recurrent passes. Switching to three adds a pass and its state. Q4 KV is a lossy memory trade-off.
-
-- **VRAM.** The Compact manifest puts the target trunk at about 2,157 MiB with the token embedding table in RAM. The drafter's FP32 trunk adds about 203 MiB. KV, GDN state and rewind buffers, the loop adapter, scratch, and driver allocations add to those figures. Per-layer GDN rewind storage follows the MTP window width. The default keeps the output head on GPU. `--head-host on` moves another 496 MiB to mapped host RAM and makes output projection PCIe-bound.
-- **RAM.** Routed expert placement uses a bounded SSD staging ring. With `--ring 0`, ring slots are bounded by the number of experts a prefill or verification batch can route to in one layer. The configured RAM target covers tier placement. The minimum ring, mapped embeddings and MTP experts, and the OS need their own headroom. Engram reads its quantized rows directly from SSD.
-- **Speed.** The cache prioritizes experts in the repeated layers. The MTP drafter reads up to 65,536 vocabulary rows by default, while the verifier scores the full target vocabulary. The draft head can change draft acceptance. Greedy parity is checked on the measured prompts in the tuning command.
-
-Every profile stays within **one model instance**. To reduce memory further, lower `--context` and `--chunk`, or switch to `--profile tiny`. If the GPU cannot allocate the model with `3gb`, try `--head-host on`. If host memory is tight, lower `--ram-mib` and use `--ring 0`; both choices increase SSD traffic.
-
-## Measure fit and speed
-
-Run on a clean target machine with the model on SSD. The included corpus covers prose, code, mathematics, and a small design task. The tuner keeps the model, pass count, and KV format fixed, builds a greedy reference with MTP disabled, then compares candidates that actually offer drafts. It selects the highest median decode rate among candidates with exact output parity and measured memory within the requested thresholds.
-
-```sh
-python3 tools/blyat.py tune --prompts bench/prompts.ids --tokens 64 --runs 2 \
-  --chunk 8 --chunk 16 --chunk 32 --placement 3584:0:256 \
-  --rss-limit-mib 7000 --vram-limit-mib 2861 -- \
-  --assets assets --backend build/strata-cuda/strata-q4-lite > results.json
-```
-
-Here 2,861 MiB is just below 3 GB in decimal bytes. The RAM limit is for process RSS, with a separate allowance for the OS. Check total VRAM and system memory on the machine as well. VRAM is sampled per process through NVIDIA's tooling or Linux amdgpu DRM accounting. Sampling may miss short peaks and unavailable measurements disqualify a candidate when a limit is supplied. RSS excludes reclaimable page cache and may exclude driver allocations. Run a long prompt near the context limit and check for swapping before relying on a fit. On Pascal, compile with CUDA 12.x on a compatible build host. Newer CUDA toolkits dropped Pascal offline compilation.
-
-`make test` verifies argument validation, the token protocol, and tuning decisions on a deterministic fixture. The bundled tests require no GPU or model download.
+The Strata tuner compares MTP candidates to a greedy reference, rejects candidates that change the output tokens, and reports decode speed and sampled memory. Its VRAM and RSS limits apply to process measurements. Use a longer prompt near your intended context limit and inspect machine-wide memory and swap activity when verifying a fit.

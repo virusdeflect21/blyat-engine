@@ -1,0 +1,82 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c9b7a1c..e58ab76 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2706,6 +2706,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             else { throw std::invalid_argument("invalid value"); }
+         }
+     ).set_env("LLAMA_ARG_LAZY_MODE"));
++    add_opt(common_arg(
++        {"--blyat-resident"},
++        "Blyat: preload and lock host weights, disable on-demand tensor reads",
++        [](common_params & params) {
++            params.load_mode = LLAMA_LOAD_MODE_MLOCK;
++            params.lazy_mode = LLAMA_LAZY_MODE_OFF;
++        }
++    ));
+     add_opt(common_arg(
+         {"--numa"}, "TYPE",
+         "attempt optimizations that help on some NUMA systems\n"
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 02e4ede..0e55e62 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -1019,33 +1019,34 @@ struct llama_mlock::impl {
+     static void raw_unlock(const void * addr, size_t len) {}
+ #endif
+ 
+-    impl() : addr(NULL), size(0), failed_already(false) {}
++    impl() : addr(NULL), size(0), offset(0) {}
+ 
+     void init(void * ptr) {
+-        GGML_ASSERT(addr == NULL && size == 0);
+-        addr = ptr;
++        GGML_ASSERT(addr == NULL && size == 0 && ptr);
++        const auto address = reinterpret_cast<uintptr_t>(ptr);
++        offset = address % lock_granularity();
++        addr = reinterpret_cast<void *>(address - offset);
+     }
+ 
+     void grow_to(size_t target_size) {
+         GGML_ASSERT(addr);
+-        if (failed_already) {
++        if (target_size == 0) {
+             return;
+         }
+-        size_t granularity = lock_granularity();
+-        target_size = (target_size + granularity - 1) & ~(granularity - 1);
++        const size_t granularity = lock_granularity();
++        target_size = (offset + target_size + granularity - 1) & ~(granularity - 1);
+         if (target_size > size) {
+             if (raw_lock((uint8_t *) addr + size, target_size - size)) {
+                 size = target_size;
+             } else {
+-                failed_already = true;
++                throw std::runtime_error("Blyat: unable to lock model weights in RAM; increase the memory lock limit or use a machine with more available RAM");
+             }
+         }
+     }
+ 
+     void * addr;
+     size_t size;
+-
+-    bool failed_already;
++    size_t offset;
+ };
+ 
+ llama_mlock::llama_mlock() : pimpl(std::make_unique<impl>()) {}
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 05940d5..4cd829e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -473,6 +473,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+ }
+ 
+ void llama_model_qwen4exp::post_arch_tensors(llama_model_loader &) {
++    // In an MTP-only run the extra slot belongs to the real draft layer.
++    if (loop_passes <= 1) {
++        return;
++    }
+     // share the physical weights, each cache slot keeps its own KV, indexer and recurrent state
+     for (int il = n_phys; il < (int) hparams.n_layer_all; ++il) {
+         layers[il] = layers[layer_phys(il)];

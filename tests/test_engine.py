@@ -50,7 +50,7 @@ class EngineTests(unittest.TestCase):
         self.backend.write_text(BACKEND)
         self.backend.chmod(0o755)
         self.backend_options = ["--assets", str(self.assets), "--backend", str(self.backend)]
-        for name in ASSETS:
+        for name in (*ASSETS, "Qwen4-35B-A3B-Ultra.strata", "Qwen4-35B-A3B-PLE-Q8_0.gguf"):
             (self.assets / name).write_bytes(b"fixture")
 
     def invoke(self, program, *args):
@@ -64,18 +64,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         argv = result.stdout.splitlines()
         self.assertEqual(argv[:3], [str(self.backend), "--serve", "--blyat-lean"])
-        flags = {"--blyat-mtp-experts-host", "--blyat-head-host"}
+        flags = {"--blyat-mtp-experts-host", "--blyat-head-host", "--blyat-resident"}
         pairs = [arg for arg in argv[3:] if arg not in flags]
         return {**dict(zip(pairs[::2], pairs[1::2])), **dict.fromkeys(flags.intersection(argv), True)}
 
-    def test_3gb_keeps_drafter_experts_in_host_ram(self):
+    def test_quality_is_default_and_disables_ssd_weight_streaming(self):
         plan = self.plan()
+        self.assertTrue(plan["--model"].endswith("-Ultra.strata"))
+        self.assertTrue(plan["--ple-gguf"].endswith("PLE-Q8_0.gguf"))
+        self.assertEqual(plan["--kv"], "fp16")
+        self.assertEqual(plan["--elastic"], "off")
+        self.assertEqual(plan["--loop-mtp"], "on")
+        self.assertTrue(plan["--blyat-resident"])
+        self.assertNotIn("--ram-budget-mib", plan)
+
+    def test_3gb_keeps_drafter_experts_in_host_ram(self):
+        plan = self.plan("--profile", "3gb")
         self.assertEqual(plan["--max-ctx"], "1024")
         self.assertEqual(plan["--ram-budget-mib"], "3584")
         self.assertEqual(plan["--vram-budget"], "0.0000000000")
         self.assertTrue(plan["--blyat-mtp-experts-host"])
         self.assertNotIn("--blyat-head-host", plan)
-        self.assertTrue(self.plan("--head-host", "on")["--blyat-head-host"])
+        self.assertTrue(self.plan("--profile", "3gb", "--head-host", "on")["--blyat-head-host"])
 
     def test_tiny_keeps_all_four_components_and_caps_experts(self):
         plan = self.plan("--profile", "tiny")

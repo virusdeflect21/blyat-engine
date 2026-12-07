@@ -11,9 +11,14 @@ typedef struct {
     int context, chunk, ram_mib, vram_mib, reserve_mib;
     int kv_initial, ring, ple_rows, passes, spec, device;
     const char *kv, *embed;
-    int mtp_experts_host, head_host;
+    int mtp_experts_host, head_host, resident;
 } Config;
 
+static const Config quality = {
+    .context = 1024, .chunk = 16, .vram_mib = 0, .reserve_mib = 384,
+    .passes = 3, .spec = 2, .kv = "fp16", .embed = "on",
+    .mtp_experts_host = 1, .head_host = 1, .resident = 1,
+};
 static const Config target3gb = {
     .context = 1024, .chunk = 16, .ram_mib = 3584, .vram_mib = 0, .reserve_mib = 384,
     .kv_initial = 512, .ring = 256, .ple_rows = 4096, .passes = 2, .spec = 1,
@@ -38,7 +43,7 @@ static const Config fast = {
 static void usage(FILE *out) {
     fputs("Usage: blyat-engine run|plan --assets DIR [options]\n"
           "       blyat-engine --help\n\n"
-          "  --profile 3gb|tiny|balanced|fast  Policy defaults (default 3gb)\n"
+          "  --profile quality|3gb|tiny|balanced|fast  Policy defaults (default quality)\n"
           "  --backend PATH                 Patched Q4 Lite binary (default strata-q4-lite)\n"
           "  --context N                    Context limit in tokens (64..262144)\n"
           "  --chunk N                      Prompt microbatch (4..4096)\n"
@@ -81,11 +86,12 @@ static const char *choice(const char *flag, const char *s, const char *const *ch
 }
 
 static Config profile(const char *name) {
+    if (!strcmp(name, "quality")) return quality;
     if (!strcmp(name, "3gb")) return target3gb;
     if (!strcmp(name, "tiny")) return tiny;
     if (!strcmp(name, "balanced")) return balanced;
     if (!strcmp(name, "fast")) return fast;
-    fail("--profile", "expected 3gb, tiny, balanced, or fast");
+    fail("--profile", "expected quality, 3gb, tiny, balanced, or fast");
     return tiny;
 }
 
@@ -126,12 +132,12 @@ static void number(Command *cmd, const char *flag, int value) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--help")) { usage(stdout); return 0; }
-    if (argc == 2 && !strcmp(argv[1], "--version")) { puts("blyat-engine 0.1.0"); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--version")) { puts("blyat-engine 0.2.0"); return 0; }
     if (argc < 2) { usage(stderr); return 2; }
     const int check = !strcmp(argv[1], "run");
     if (!check && strcmp(argv[1], "plan")) fail(argv[1], "expected run or plan");
 
-    Config c = target3gb;
+    Config c = quality;
     const char *dir = NULL, *backend = "strata-q4-lite";
     if ((argc - 2) % 2) fail(argv[argc - 1], "missing option value");
     for (int i = 2; i < argc; i += 2)
@@ -141,6 +147,9 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i += 2) {
         const char *opt = argv[i], *val = argv[i + 1];
         if (!strcmp(opt, "--profile")) continue;
+        if (c.resident && (!strcmp(opt, "--ram-mib") || !strcmp(opt, "--ring") ||
+                           !strcmp(opt, "--ple-rows") || !strcmp(opt, "--kv-initial")))
+            fail(opt, "an SSD streaming option; quality loads all weights into RAM or VRAM");
         if (!strcmp(opt, "--assets")) dir = val;
         else if (!strcmp(opt, "--backend")) backend = val;
         else if (!strcmp(opt, "--context")) c.context = integer(opt, val, 64, 262144);
@@ -169,8 +178,8 @@ int main(int argc, char **argv) {
     if (c.chunk > c.context) c.chunk = c.context;
 
     char model[PATH_MAX], ple[PATH_MAX], loop[PATH_MAX], sidecar[PATH_MAX], mtp[PATH_MAX], expert_gib[64];
-    asset_path(model, dir, "Qwen4-35B-A3B-Compact.strata", check);
-    asset_path(ple, dir, "Qwen4-35B-A3B-PLE-Q4.gguf", check);
+    asset_path(model, dir, c.resident ? "Qwen4-35B-A3B-Ultra.strata" : "Qwen4-35B-A3B-Compact.strata", check);
+    asset_path(ple, dir, c.resident ? "Qwen4-35B-A3B-PLE-Q8_0.gguf" : "Qwen4-35B-A3B-PLE-Q4.gguf", check);
     asset_path(loop, dir, "ckpt_best_alesha_v3.safetensors", check);
     asset_path(sidecar, dir, "ckpt_best_alesha_v3.json", check);
     if (c.spec) asset_path(mtp, dir, "Qwen4-35B-A3B-MTP.strata", check);
@@ -191,12 +200,14 @@ int main(int argc, char **argv) {
     number(&cmd, "--max-ctx", c.context);
     number(&cmd, "--chunk", c.chunk);
     pair(&cmd, "--kv", c.kv);
-    pair(&cmd, "--elastic", "on");
-    number(&cmd, "--kv-init-cells", c.kv_initial);
-    number(&cmd, "--ram-budget-mib", c.ram_mib);
+    pair(&cmd, "--elastic", c.resident ? "off" : "on");
     number(&cmd, "--vram-reserve", c.reserve_mib);
-    number(&cmd, "--ring-slots", c.ring);
-    number(&cmd, "--blyat-ple-rows", c.ple_rows);
+    if (!c.resident) {
+        number(&cmd, "--kv-init-cells", c.kv_initial);
+        number(&cmd, "--ram-budget-mib", c.ram_mib);
+        number(&cmd, "--ring-slots", c.ring);
+        number(&cmd, "--blyat-ple-rows", c.ple_rows);
+    }
     number(&cmd, "--device", c.device);
     pair(&cmd, "--embed-host", c.embed);
     pair(&cmd, "--eos", "248046,248044");
@@ -208,6 +219,7 @@ int main(int argc, char **argv) {
 
     if (c.spec && c.mtp_experts_host) add(&cmd, "--blyat-mtp-experts-host");
     if (c.head_host) add(&cmd, "--blyat-head-host");
+    if (c.resident) add(&cmd, "--blyat-resident");
 
     if (!check) {
         for (size_t i = 0; i < cmd.argc; ++i) puts(cmd.argv[i]);

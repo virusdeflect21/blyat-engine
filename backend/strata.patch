@@ -1,3 +1,47 @@
+diff --git a/engine/include/strata/kernels/ngram.hpp b/engine/include/strata/kernels/ngram.hpp
+index c72a2c5..1c250f5 100644
+--- a/engine/include/strata/kernels/ngram.hpp
++++ b/engine/include/strata/kernels/ngram.hpp
+@@ -174,6 +174,7 @@ struct PleIoOptions {
+     /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
+     /// the process working-set minimum plus VirtualLock on Windows; `locked()` reports the outcome.
+     bool lock = false;
++    bool require_resident = false;   ///< Mmap only. Fail open when the full table cannot be locked.
+     /// Direct mode with the I/O worker only: keep the SSD awake while rows are asked for - one page of the table
+     /// after this long without a read (0 = off), until `keepalive_window_s` after the last request for rows
+     /// (see PleReader::set_keepalive).
+diff --git a/engine/src/kernels/ngram.cpp b/engine/src/kernels/ngram.cpp
+index 8a008d9..81f679f 100644
+--- a/engine/src/kernels/ngram.cpp
++++ b/engine/src/kernels/ngram.cpp
+@@ -363,6 +363,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
+ 
+ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
+     close();
++    if (io.require_resident && io.mode != PleIo::Mmap) {
++        err = "resident PLE requires a mapped table";
++        return false;
++    }
+     try {
+         impl_->file = new GgufFile(gguf_path);
+     } catch (const std::exception& e) {
+@@ -464,7 +468,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+         impl_->n_rows = n_rows;
+     }
+-    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
++    if (io.require_resident) {
++        const auto lock = strata::platform::lock_resident(const_cast<uint8_t*>(impl_->data), need);
++        if (!lock.ok || lock.locked_bytes != need) {
++            err = "cannot keep the Engram table resident: " + lock.note;
++            close();
++            return false;
++        }
++        impl_->locked = impl_->faulted = true;
++    } else if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
+ #if defined(_WIN32)
+         // Windows has no mlock: the platform helper raises the process's minimum working set and
+         // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
 diff --git a/engine/src/q4lite/CMakeLists.txt b/engine/src/q4lite/CMakeLists.txt
 index 952227a..3c662a0 100644
 --- a/engine/src/q4lite/CMakeLists.txt
@@ -265,22 +309,24 @@ index 7e5fcdd..d0eca8f 100644
  // load-time transform: ssm_a = -exp(A_log)
  void gdn_ssm_a_from_alog(const float* A_log, float* ssm_a, int hv, cudaStream_t st);
 diff --git a/engine/src/q4lite/q4_main.cpp b/engine/src/q4lite/q4_main.cpp
-index 4e6dea6..f108073 100644
+index 4e6dea6..cd00adb 100644
 --- a/engine/src/q4lite/q4_main.cpp
 +++ b/engine/src/q4lite/q4_main.cpp
-@@ -83,6 +83,8 @@ struct Opts {
+@@ -83,6 +83,9 @@ struct Opts {
      int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
      int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
      int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
++    bool blyat_resident = false;
 +    bool blyat_lean = false, blyat_mtp_experts_host = false, blyat_head_host = false;
 +    int blyat_ple_rows = -1;
      int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
      long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
  };
-@@ -134,6 +136,19 @@ bool parse_args(int argc, char** argv, Opts& o) {
+@@ -134,6 +137,20 @@ bool parse_args(int argc, char** argv, Opts& o) {
          else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
          else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
          else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
++        else if (a == "--blyat-resident") o.blyat_resident = true;
 +        else if (a == "--blyat-lean") o.blyat_lean = true;
 +        else if (a == "--blyat-mtp-experts-host") o.blyat_mtp_experts_host = true;
 +        else if (a == "--blyat-head-host") o.blyat_head_host = true;
@@ -297,7 +343,17 @@ index 4e6dea6..f108073 100644
          else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
          else if (a == "--ids") o.ids_csv = next();
          else if (a == "--ids-file") o.ids_file = next();
-@@ -282,11 +297,13 @@ int main(int argc, char** argv) {
+@@ -273,7 +290,8 @@ int main(int argc, char** argv) {
+     cudaSetDevice(o.device);
+     bool integrated = false;
+     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+-    const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
++    const int el_mode = o.blyat_resident ? 0 :
++                        o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
+     void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
+     if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
+         const uint64_t hold = free0 - (static_cast<uint64_t>(o.vram_cap_mib) << 20);
+@@ -282,11 +300,17 @@ int main(int argc, char** argv) {
          std::printf("vram cap: the card is held to %d MiB (ballast %llu MiB)\n", o.vram_cap_mib, static_cast<unsigned long long>(hold >> 20));
      }
      lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
@@ -307,11 +363,15 @@ index 4e6dea6..f108073 100644
      strata::kernels::PleTable ple;
      if (!o.ple.empty()) {
          strata::kernels::PleIoOptions io;
++        if (o.blyat_resident) {
++            io.mode = strata::kernels::PleIo::Mmap;
++            io.require_resident = true;
++        }
 +        if (o.blyat_ple_rows >= 0) io.cache_rows = static_cast<uint64_t>(o.blyat_ple_rows);
          if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
          std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
      }
-@@ -296,10 +313,20 @@ int main(int argc, char** argv) {
+@@ -296,10 +320,20 @@ int main(int argc, char** argv) {
      eo.kv_format = o.kv_format;
      eo.device = o.device;
      eo.capture = o.capture;
@@ -334,7 +394,7 @@ index 4e6dea6..f108073 100644
      if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
      if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs are off while it runs.  The MTP drafter stays (the host verify cycle, q4_mtp.hpp SpecDecoder) unless --loop-mtp off
          if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
-@@ -325,10 +352,10 @@ int main(int argc, char** argv) {
+@@ -325,10 +359,10 @@ int main(int argc, char** argv) {
      auto mtp_start = [&]() -> bool {
          Q4File mf;
          if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return false; }
@@ -347,7 +407,7 @@ index 4e6dea6..f108073 100644
          if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return false; }
          std::printf("%s\n", mtp.report().c_str());
          return true;
-@@ -345,22 +372,31 @@ int main(int argc, char** argv) {
+@@ -345,36 +379,48 @@ int main(int argc, char** argv) {
          eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
          eopt.path = o.model;
          eopt.ring_slots = o.ring_slots;
@@ -383,7 +443,17 @@ index 4e6dea6..f108073 100644
          std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
      } else {
          const uint64_t freeb = q4_free_device_bytes(o.device);
-@@ -374,7 +410,7 @@ int main(int argc, char** argv) {
+         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
+         ExpertPlan plan;
+         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
+-        if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
++        if (o.vram_budget_gb >= 0.0) {
++            const auto cap = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
++            plan.vram_budget = o.blyat_resident ? std::min(plan.vram_budget, cap) : cap;
++        }
+         plan.vram_frac = o.expert_frac;
+         std::string how = "expert id order";
+         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how, lw_lo, lw_hi, lw)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
          if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
          std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                      model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
