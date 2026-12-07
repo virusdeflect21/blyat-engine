@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,10 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = ROOT / "build" / "blyat-engine"
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
+ENGINE = ROOT / "build" / f"blyat-engine{EXE}"
+QUOTE = ROOT / "build" / f"quote-test{EXE}"
 FORK = ROOT / "tools" / "blyat.py"
 ASSETS = (
     "Qwen4-35B-A3B-Compact.strata",
@@ -46,9 +50,15 @@ class EngineTests(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.assets = self.base / "models with spaces"
         self.assets.mkdir()
-        self.backend = self.base / "fake backend"
-        self.backend.write_text(BACKEND)
-        self.backend.chmod(0o755)
+        if WINDOWS:
+            # CreateProcess cannot run a script with a shebang; a batch file forwards to Python.
+            (self.base / "fake_backend.py").write_text(BACKEND)
+            self.backend = self.base / "fake backend.cmd"
+            self.backend.write_text(f'@"{sys.executable}" "%~dp0fake_backend.py" %*\r\n')
+        else:
+            self.backend = self.base / "fake backend"
+            self.backend.write_text(BACKEND)
+            self.backend.chmod(0o755)
         self.backend_options = ["--assets", str(self.assets), "--backend", str(self.backend)]
         for name in (*ASSETS, "Qwen4-35B-A3B-Ultra.strata", "Qwen4-35B-A3B-PLE-Q8_0.gguf"):
             (self.assets / name).write_bytes(b"fixture")
@@ -102,6 +112,47 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(override["--vram-budget"], "0.0009765625")
         self.assertNotIn("--vram-budget", self.plan("--profile", "fast"))
 
+    def test_laptop_streams_compact_from_ssd_for_16gb_ram_3gb_vram(self):
+        plan = self.plan("--profile", "laptop", "--ram-mib", "6144")
+        self.assertTrue(plan["--model"].endswith("-Compact.strata"))
+        self.assertTrue(plan["--ple-gguf"].endswith("PLE-Q4.gguf"))
+        self.assertEqual(plan["--elastic"], "on")
+        self.assertEqual(plan["--ram-budget-mib"], "6144")
+        self.assertEqual(plan["--vram-budget"], "0.0000000000")
+        self.assertEqual(plan["--max-ctx"], "8192")
+        self.assertEqual(plan["--kv"], "int8")
+        self.assertEqual(plan["--embed-host"], "on")
+        self.assertEqual(plan["--blyat-ple-rows"], "1048576")
+        self.assertEqual(plan["--loop-passes"], "3")
+        self.assertEqual(plan["--spec"], "2")
+        self.assertTrue(plan["--blyat-mtp-experts-host"])
+        self.assertNotIn("--blyat-resident", plan)
+
+    @unittest.skipIf(WINDOWS, "the available-memory override is a Linux test hook")
+    def test_laptop_auto_ram_leaves_headroom_and_is_clamped(self):
+        for available, expected in ((10240, "6144"), (4096, "1024"), (65536, "8448")):
+            with self.subTest(available=available):
+                result = subprocess.run(
+                    [str(ENGINE), "plan", *self.backend_options, "--profile", "laptop"],
+                    text=True, capture_output=True, timeout=15,
+                    env={**os.environ, "BLYAT_AVAILABLE_MIB": str(available)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = result.stdout.splitlines()
+                self.assertEqual(argv[argv.index("--ram-budget-mib") + 1], expected)
+
+    def test_quality_rejects_auto_ram(self):
+        result = self.invoke([ENGINE], "plan", *self.backend_options, "--ram-mib", "auto")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("SSD streaming option", result.stderr)
+
+    def test_run_forwards_protocol_through_launcher(self):
+        script = [sys.executable, FORK]
+        result = self.invoke(script, "chat", "--ids", "12,13", "--tokens", 3, "--",
+                             *self.backend_options, "--profile", "laptop", "--ram-mib", "2048")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["ids"], [5, 5, 5])
+
     def test_numeric_validation(self):
         for options in (
             ["--passes", "4"], ["--ram-mib", "0"], ["--vram-mib", "-1"],
@@ -152,6 +203,59 @@ class EngineTests(unittest.TestCase):
                              *self.backend_options)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIsNone(json.loads(result.stdout)["fastest"])
+
+
+def parse_windows_command_line(line):
+    """Split a command line the way CommandLineToArgvW and the Microsoft C runtime do."""
+    args, i, n = [], 0, len(line)
+    while True:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i >= n:
+            return args
+        current, quoted = [], False
+        while i < n and (quoted or line[i] not in " \t"):
+            slashes = 0
+            while i < n and line[i] == "\\":
+                slashes += 1
+                i += 1
+            if i < n and line[i] == '"':
+                current.append("\\" * (slashes // 2))
+                if slashes % 2:
+                    current.append('"')
+                elif quoted and i + 1 < n and line[i + 1] == '"':
+                    current.append('"')
+                    i += 1
+                else:
+                    quoted = not quoted
+                i += 1
+            else:
+                current.append("\\" * slashes)
+                if i < n and (quoted or line[i] not in " \t"):
+                    current.append(line[i])
+                    i += 1
+        args.append("".join(current))
+
+
+class QuoteTests(unittest.TestCase):
+    def roundtrip(self, args):
+        result = subprocess.run([str(QUOTE)], input="".join(f"{arg}\n" for arg in args).encode(),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(parse_windows_command_line(result.stdout.decode()), args)
+
+    def test_known_cases(self):
+        self.roundtrip([r"C:\models with spaces\Qwen4-35B-A3B-Compact.strata", "--eos", "248046,248044",
+                        "", 'a"b', "x y\\", "trailing\\", '\\"', "tab\there", r"\\server\share\a b"])
+
+    def test_random_arguments(self):
+        rng = random.Random(1)
+        alphabet = 'ab \t\\"'
+        for _ in range(300):
+            args = ["".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 9)))
+                    for _ in range(rng.randrange(1, 6))]
+            with self.subTest(args=args):
+                self.roundtrip(args)
 
 
 if __name__ == "__main__":

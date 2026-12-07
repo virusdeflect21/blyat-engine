@@ -6,17 +6,25 @@ import json
 import math
 import os
 from pathlib import Path
-import selectors
+import queue
 import shlex
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+try:
+    import psutil  # optional; the only memory source on Windows
+except ImportError:
+    psutil = None
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = os.name == "nt"
+ENGINE = ROOT / "build" / ("blyat-engine.exe" if WINDOWS else "blyat-engine")
 
 
 class Session:
@@ -28,18 +36,19 @@ class Session:
         self.next_sample = 0.0
         self.rss = self.vram = None
         self.buffer = bytearray()
+        self.chunks = queue.Queue()
         self.context = self.vocab = 0
         self.mtp = False
 
     def __enter__(self):
         self.log = tempfile.TemporaryFile()
-        self.selector = selectors.DefaultSelector()
         self.process = None
         try:
             self.process = subprocess.Popen(
                 self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log
             )
-            self.selector.register(self.process.stdout, selectors.EVENT_READ)
+            # Windows cannot select() on pipes, so one thread reads and hands chunks over a queue.
+            threading.Thread(target=self.pump, daemon=True).start()
             started = time.monotonic()
             for line in self.lines(started + self.timeout):
                 fields = line.split()
@@ -55,8 +64,16 @@ class Session:
             self.__exit__(*sys.exc_info())
             raise
 
+    def pump(self):
+        stream = self.process.stdout
+        try:
+            while part := os.read(stream.fileno(), 65536):
+                self.chunks.put(part)
+        except (OSError, ValueError):
+            pass
+        self.chunks.put(b"")
+
     def __exit__(self, *_):
-        self.selector.close()
         try:
             if self.process is not None:
                 try:
@@ -92,22 +109,39 @@ class Session:
             return
         self.next_sample = now + 0.5
         proc = Path("/proc") / str(self.process.pid)
-        try:
-            for line in (proc / "status").read_text().splitlines():
-                if line.startswith("VmHWM:"):
-                    self.rss = max(self.rss or 0, int(line.split()[1]) / 1024)
-                    break
-        except FileNotFoundError:
-            return
+        pids = {self.process.pid}
+        if proc.is_dir():
+            try:
+                for line in (proc / "status").read_text().splitlines():
+                    if line.startswith("VmHWM:"):
+                        self.rss = max(self.rss or 0, int(line.split()[1]) / 1024)
+                        break
+            except FileNotFoundError:
+                return
+        elif psutil is not None:
+            # On Windows the launcher runs the backend as a child. The sum of per-process peaks
+            # can only overstate the peak of the tree, which keeps the RSS limit conservative.
+            try:
+                root = psutil.Process(self.process.pid)
+                tree = [root, *root.children(recursive=True)]
+                peak = 0
+                for member in tree:
+                    info = member.memory_info()
+                    peak += getattr(info, "peak_wset", info.rss)
+                    pids.add(member.pid)
+                self.rss = max(self.rss or 0, peak / 1048576)
+            except psutil.Error:
+                return
         if self.smi:
             try:
                 output = subprocess.run(
                     [self.smi, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
                     text=True, capture_output=True, check=True, timeout=1,
                 ).stdout
-                pid = str(self.process.pid)
+                wanted = {str(pid) for pid in pids}
+                # Under the Windows WDDM driver model this column reads [N/A] and VRAM stays unmeasured.
                 used = [int(mem) for a, sep, b in (line.partition(",") for line in output.splitlines())
-                        if sep and a.strip() == pid and (mem := b.strip()).isdigit()]
+                        if sep and a.strip() in wanted and (mem := b.strip()).isdigit()]
                 if used:
                     self.vram = max(self.vram or 0, sum(used))
                     return
@@ -139,19 +173,22 @@ class Session:
             line, sep, rest = self.buffer.partition(b"\n")
             if sep:
                 self.buffer = bytearray(rest)
-                line = line.decode().strip()
+                line = line.decode(errors="replace").strip()
                 if line.startswith("ERR "):
                     raise self.error(line[4:])
                 if line:
                     yield line
                 continue
-            if self.selector.select(max(0, min(0.25, deadline - time.monotonic()))):
-                part = os.read(self.process.stdout.fileno(), 65536)
-                if not part:
-                    raise self.error("backend closed its output")
-                self.buffer.extend(part)
-                if len(self.buffer) > 1048576:
-                    raise self.error("backend returned an oversized protocol line")
+            try:
+                part = self.chunks.get(timeout=max(0, min(0.25, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            if not part:
+                self.chunks.put(b"")  # stay closed for later reads
+                raise self.error("backend closed its output")
+            self.buffer.extend(part)
+            if len(self.buffer) > 1048576:
+                raise self.error("backend returned an oversized protocol line")
         raise self.error("backend timed out")
 
     def generate(self, ids, limit):
@@ -319,7 +356,7 @@ def main():
     tune_args.add_argument("--rss-limit-mib", type=int)
     tune_args.add_argument("--vram-limit-mib", type=int)
     for subparser in (chat_args, tune_args):
-        subparser.add_argument("--engine", default=str(ROOT / "build" / "blyat-engine"))
+        subparser.add_argument("--engine", default=str(ENGINE))
         subparser.add_argument("--timeout", type=float, default=600, help="startup or request timeout in seconds")
         subparser.add_argument("--tokens", type=int, default=64)
         subparser.add_argument("options", nargs=argparse.REMAINDER, metavar="-- ENGINE_OPTIONS")

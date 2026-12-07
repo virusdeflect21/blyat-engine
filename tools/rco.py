@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
-import resource
 import shlex
 import shutil
 import subprocess
@@ -85,6 +84,8 @@ def fetch(args):
 
 
 def available_ram():
+    if not Path("/proc/meminfo").is_file():
+        raise ValueError("the resident RCO path needs Linux; use the Strata laptop profile on Windows")
     meminfo = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
     free = int(meminfo["MemAvailable"].split()[0]) * 1024
     cgroup = Path("/sys/fs/cgroup")
@@ -117,6 +118,8 @@ def preflight(args, required):
         raise ValueError(f"resident startup needs about {(required + 3 * GIB) / GIB:.1f} GiB of available RAM "
                          f"including workspace. This run has {available / GIB:.1f} GiB")
     if args.gpu_layers == 0:
+        import resource  # POSIX only; the RCO path is Linux-only, but plan and fetch work anywhere
+
         soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
         if soft == resource.RLIM_INFINITY or soft >= required:
             return

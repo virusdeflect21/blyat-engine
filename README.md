@@ -4,6 +4,29 @@ Quality-first local Qwen4 inference with resident weights. The recommended model
 
 DASLab measured 76.08 on its five-benchmark task average for IQ3_XXS and 75.91 for the BF16 base model. IQ3_XXS is a mixed-precision quantization with an average of 3.25 bits per weight. Those results used the BF16 Engram table. DASLab did not report the same benchmark with Q8_0 Engram or the Titus adapter. [DASLab model card](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Titus v2.2 results](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 
+## Windows laptop: 16 GB RAM and a 3 GB card
+
+The `laptop` profile runs the Strata path natively on Windows within 16 GB of system RAM and 3 GB of VRAM. It uses the **Compact** pack and the **Q4 Engram** table with the Titus loop (three passes) and two MTP drafts.
+
+- **On the card:** the dense trunk of the Compact pack (2.6 GiB, with the 0.5 GiB token embedding moved to host RAM) and an int8 KV cache for the 8K context (about 0.1 GiB). No experts are placed on the card.
+- **In RAM:** experts are pinned up to the RAM that is free at launch less a 4 GiB headroom, clamped to between 1 and 8.25 GiB. `plan` prints the number it chose. Pass `--ram-mib N` to fix it.
+- **On the SSD:** experts that do not fit in RAM, and the 11.5 GB Engram table, which is read through a cache of about 95 MB. Use an NVMe SSD. The compact asset set needs about 24 GB of disk.
+
+These placements follow Strata's published sizes, but they have not been measured on a 3 GB card. If the card runs out of memory, add `--head-host on` to move the output projection to host RAM, then try `--spec 1` or `--context 4096`.
+
+Install Git, CMake 3.24 or later, Python 3.12, Visual Studio 2022 Build Tools with the C++ workload, and the CUDA toolkit. Then run in PowerShell:
+
+```powershell
+cmake -S . -B build; cmake --build build --config Release
+powershell -ExecutionPolicy Bypass -File tools\build-backend.ps1 -Arch 86   # RTX 30; 75 for RTX 20/GTX 16, 61 for GTX 10 with CUDA 12.x
+python tools\assets.py fetch assets laptop
+python -m pip install jinja2 tokenizers psutil
+build\blyat-engine.exe plan --profile laptop --assets assets
+python tools\blyat.py chat --text "Explain why bread rises." -- --profile laptop --assets assets --backend build\strata-cuda\Release\strata-q4-lite.exe
+```
+
+`build-backend.ps1` prints the path of the backend it built. On Windows the launcher runs the backend as a child process in a job object, so the backend stops if the launcher is killed. The tuner reads memory through `psutil`. VRAM is not measured per process under the Windows WDDM driver model, so a `--vram-limit-mib` check fails instead of passing unmeasured.
+
 ## Run GSQ-RCO
 
 On Linux with Python 3.11+, a compiler, CMake, Git, and curl:
@@ -46,13 +69,13 @@ The C launcher's default `quality` profile provides the other compatibility path
 make
 tools/build-backend.sh cuda 61  # Pascal, CUDA 12.x
 # tools/build-backend.sh hip gfx1030
-tools/assets.sh fetch assets ultra
+python3 tools/assets.py fetch assets ultra
 build/blyat-engine run --assets assets --backend build/strata-cuda/strata-q4-lite
 ```
 
 The default quality profile places the output projection, token embeddings, and MTP experts in host RAM to conserve VRAM. The Ultra and Engram files together are about **49.84 GB** before the MTP and loop files. Plan for **64 GiB of system RAM** when targeting a small GPU. Full-model fit and speed on a 3 GB card still need measurement. For the raw-token protocol, wait for `READY`, send `GEN 32 temperature=0 seed=1 248045,872,198`, and read the `T` lines until `DONE`. Send `QUIT` to exit. For optional text input, install `jinja2` and `tokenizers` and use `tools/blyat.py chat`.
 
-The older `3gb`, `tiny`, `balanced`, and `fast` C profiles are explicit compatibility options. They use the Compact model and Q4 Engram with SSD-backed expert placement. Fetch those assets with `tools/assets.sh fetch assets compact` if you need to reproduce the prior setup. The Strata fork is pinned to [`50b4006`](https://github.com/aiordanescu/Strata/tree/50b4006c2f4fa52f0f0af52477f6b39ab9dee65f). [Strata model card](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+The `laptop` profile above and the older `3gb`, `tiny`, `balanced`, and `fast` C profiles are explicit compatibility options. They use the Compact model and Q4 Engram with SSD-backed expert placement, and accept `--ram-mib auto`. Fetch those assets with `python3 tools/assets.py fetch assets compact` if you need to reproduce the prior setup. The Strata fork is pinned to [`50b4006`](https://github.com/aiordanescu/Strata/tree/50b4006c2f4fa52f0f0af52477f6b39ab9dee65f). [Strata model card](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
 
 ## Verification
 
