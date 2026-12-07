@@ -1,0 +1,4 @@
+Explain why bread rises. Use two short paragraphs and give a home-kitchen example.
+Write a Python function that merges overlapping sorted half-open intervals. Include three examples and explain the time complexity.
+Find the number of positive divisors of 840. Show how the prime factors give the answer and verify the result.
+Design a lightweight CLI for a library that records book loans. Describe the commands for checkout, return, and overdue records. Describe how you would test duplicate checkouts, time zones, and interrupted writes. Give a small JSON example for a loan record.

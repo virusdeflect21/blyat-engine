@@ -1,0 +1,6 @@
+/build/
+/.strata-source/
+/assets/
+/.venv/
+__pycache__/
+*.pyc
